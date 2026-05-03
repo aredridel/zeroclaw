@@ -74,9 +74,37 @@ impl DiscordHistoryChannel {
         self.channel_ids.is_empty() || self.channel_ids.iter().any(|c| c == channel_id)
     }
 
-    fn bot_user_id_from_token(token: &str) -> Option<String> {
-        let part = token.split('.').next()?;
-        base64_decode(part)
+    async fn get_bot_user_id(&self) -> String {
+        let id = async {
+            let resp: serde_json::Value = self
+                .http_client()
+                .get("https://discord.com/api/v10/users/@me")
+                .header("Authorization", format!("Bot {}", self.bot_token))
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            resp.get("id")?.as_str().map(|s| s.to_string())
+        }
+        .await
+        .unwrap_or_default();
+
+        if id.is_empty() {
+            tracing::error!(
+                error_key = "discord.bot_user_id_fetch_failed",
+                "Discord: failed to fetch bot user ID from /users/@me — \
+                 mention detection and self-message filtering will not work"
+            );
+        } else {
+            tracing::info!(
+                error_key = "discord.bot_user_id_resolved",
+                "Discord: bot user ID resolved from API: {id}"
+            );
+        }
+
+        id
     }
 
     async fn resolve_channel_name(&self, channel_id: &str) -> String {
@@ -146,40 +174,6 @@ impl DiscordHistoryChannel {
     }
 }
 
-const BASE64_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-#[allow(clippy::cast_possible_truncation)]
-fn base64_decode(input: &str) -> Option<String> {
-    let padded = match input.len() % 4 {
-        2 => format!("{input}=="),
-        3 => format!("{input}="),
-        _ => input.to_string(),
-    };
-    let mut bytes = Vec::new();
-    let chars: Vec<u8> = padded.bytes().collect();
-    for chunk in chars.chunks(4) {
-        if chunk.len() < 4 {
-            break;
-        }
-        let mut v = [0usize; 4];
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                v[i] = 0;
-            } else {
-                v[i] = BASE64_ALPHABET.iter().position(|&a| a == b)?;
-            }
-        }
-        bytes.push(((v[0] << 2) | (v[1] >> 4)) as u8);
-        if chunk[2] != b'=' {
-            bytes.push((((v[1] & 0xF) << 4) | (v[2] >> 2)) as u8);
-        }
-        if chunk[3] != b'=' {
-            bytes.push((((v[2] & 0x3) << 6) | v[3]) as u8);
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
 fn contains_bot_mention(content: &str, bot_user_id: &str) -> bool {
     if bot_user_id.is_empty() {
         return false;
@@ -220,7 +214,7 @@ impl Channel for DiscordHistoryChannel {
 
     #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
-        let bot_user_id = Self::bot_user_id_from_token(&self.bot_token).unwrap_or_default();
+        let bot_user_id = self.get_bot_user_id().await;
 
         // Get Gateway URL
         let gw_resp: serde_json::Value = self
@@ -512,13 +506,7 @@ impl Channel for DiscordHistoryChannel {
     }
 
     async fn health_check(&self) -> bool {
-        self.http_client()
-            .get("https://discord.com/api/v10/users/@me")
-            .header("Authorization", format!("Bot {}", self.bot_token))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
+        !self.get_bot_user_id().await.is_empty()
     }
 
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
@@ -550,5 +538,30 @@ impl Channel for DiscordHistoryChannel {
             handle.abort();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroclaw_memory::NoneMemory;
+
+    fn make_test_channel() -> DiscordHistoryChannel {
+        DiscordHistoryChannel::new(
+            "invalid-token".into(),
+            None,
+            vec![],
+            vec![],
+            Arc::new(NoneMemory::new()),
+            true,
+            true,
+        )
+    }
+
+    #[tokio::test]
+    async fn get_bot_user_id_returns_empty_on_http_error() {
+        let ch = make_test_channel();
+        let id = ch.get_bot_user_id().await;
+        assert!(id.is_empty());
     }
 }

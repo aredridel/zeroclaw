@@ -145,10 +145,37 @@ impl DiscordChannel {
         self.allowed_users.iter().any(|u| u == "*" || u == user_id)
     }
 
-    fn bot_user_id_from_token(token: &str) -> Option<String> {
-        // Discord bot tokens are base64(bot_user_id).timestamp.hmac
-        let part = token.split('.').next()?;
-        base64_decode(part)
+    async fn get_bot_user_id(&self) -> String {
+        let id = async {
+            let resp: serde_json::Value = self
+                .http_client()
+                .get("https://discord.com/api/v10/users/@me")
+                .header("Authorization", format!("Bot {}", self.bot_token))
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            resp.get("id")?.as_str().map(|s| s.to_string())
+        }
+        .await
+        .unwrap_or_default();
+
+        if id.is_empty() {
+            tracing::error!(
+                error_key = "discord.bot_user_id_fetch_failed",
+                "Discord: failed to fetch bot user ID from /users/@me — \
+                 mention detection and self-message filtering will not work"
+            );
+        } else {
+            tracing::info!(
+                error_key = "discord.bot_user_id_resolved",
+                "Discord: bot user ID resolved from API: {id}"
+            );
+        }
+
+        id
     }
 }
 
@@ -592,8 +619,6 @@ async fn delete_discord_message(
     Ok(())
 }
 
-const BASE64_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Discord's maximum message length for regular messages.
 ///
 /// Discord rejects longer payloads with `50035 Invalid Form Body`.
@@ -785,44 +810,6 @@ fn normalize_incoming_content(
     Some(normalized)
 }
 
-/// Minimal base64 decode (no extra dep) — only needs to decode the user ID portion
-#[allow(clippy::cast_possible_truncation)]
-fn base64_decode(input: &str) -> Option<String> {
-    let padded = match input.len() % 4 {
-        2 => format!("{input}=="),
-        3 => format!("{input}="),
-        _ => input.to_string(),
-    };
-
-    let mut bytes = Vec::new();
-    let chars: Vec<u8> = padded.bytes().collect();
-
-    for chunk in chars.chunks(4) {
-        if chunk.len() < 4 {
-            break;
-        }
-
-        let mut v = [0usize; 4];
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                v[i] = 0;
-            } else {
-                v[i] = BASE64_ALPHABET.iter().position(|&a| a == b)?;
-            }
-        }
-
-        bytes.push(((v[0] << 2) | (v[1] >> 4)) as u8);
-        if chunk[2] != b'=' {
-            bytes.push((((v[1] & 0xF) << 4) | (v[2] >> 2)) as u8);
-        }
-        if chunk[3] != b'=' {
-            bytes.push((((v[2] & 0x3) << 6) | v[3]) as u8);
-        }
-    }
-
-    String::from_utf8(bytes).ok()
-}
-
 #[async_trait]
 impl Channel for DiscordChannel {
     fn name(&self) -> &str {
@@ -928,7 +915,7 @@ impl Channel for DiscordChannel {
 
     #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
-        let bot_user_id = Self::bot_user_id_from_token(&self.bot_token).unwrap_or_default();
+        let bot_user_id = self.get_bot_user_id().await;
 
         // Get Gateway URL
         let gw_resp: serde_json::Value = self
@@ -1267,13 +1254,7 @@ impl Channel for DiscordChannel {
     }
 
     async fn health_check(&self) -> bool {
-        self.http_client()
-            .get("https://discord.com/api/v10/users/@me")
-            .header("Authorization", format!("Bot {}", self.bot_token))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
+        !self.get_bot_user_id().await.is_empty()
     }
 
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
@@ -1710,25 +1691,17 @@ impl Channel for DiscordChannel {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn get_bot_user_id_returns_empty_on_http_error() {
+        let ch = DiscordChannel::new("invalid-token".into(), None, vec![], false, false);
+        let id = ch.get_bot_user_id().await;
+        assert!(id.is_empty());
+    }
+
     #[test]
     fn discord_channel_name() {
         let ch = DiscordChannel::new("fake".into(), None, vec![], false, false);
         assert_eq!(ch.name(), "discord");
-    }
-
-    #[test]
-    fn base64_decode_bot_id() {
-        // "MTIzNDU2" decodes to "123456"
-        let decoded = base64_decode("MTIzNDU2");
-        assert_eq!(decoded, Some("123456".to_string()));
-    }
-
-    #[test]
-    fn bot_user_id_extraction() {
-        // Token format: base64(user_id).timestamp.hmac
-        let token = "MTIzNDU2.fake.hmac";
-        let id = DiscordChannel::bot_user_id_from_token(token);
-        assert_eq!(id, Some("123456".to_string()));
     }
 
     #[test]
@@ -1793,24 +1766,6 @@ mod tests {
         assert!(ch.is_user_allowed("ABC"));
         assert!(!ch.is_user_allowed("abc"));
         assert!(!ch.is_user_allowed("Abc"));
-    }
-
-    #[test]
-    fn base64_decode_empty_string() {
-        let decoded = base64_decode("");
-        assert_eq!(decoded, Some(String::new()));
-    }
-
-    #[test]
-    fn base64_decode_invalid_chars() {
-        let decoded = base64_decode("!!!!");
-        assert!(decoded.is_none());
-    }
-
-    #[test]
-    fn bot_user_id_from_empty_token() {
-        let id = DiscordChannel::bot_user_id_from_token("");
-        assert_eq!(id, Some(String::new()));
     }
 
     #[test]
